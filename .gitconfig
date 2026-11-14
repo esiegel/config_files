@@ -6,9 +6,17 @@
 	pager = bat
 	excludesfile = ~/.gitignore
 [alias]
-  mainbranch= "!f() { \
-    ref=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@'); \
-    echo $ref ; \
+  mainbranch = "!f() { \
+      ref=$(git symbolic-ref -q refs/remotes/origin/HEAD); \
+      if [ -n \"$ref\" ]; then \
+          echo \"${ref#refs/remotes/origin/}\"; \
+      elif git show-ref -q --verify refs/heads/main; then \
+          echo main; \
+      elif git show-ref -q --verify refs/heads/master; then \
+          echo master; \
+      else \
+          git branch --show-current; \
+      fi; \
   }; f"
   ancestor= "!f() { \
     git merge-base $(git mainbranch) HEAD ; \
