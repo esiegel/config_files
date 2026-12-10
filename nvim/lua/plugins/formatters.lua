@@ -48,6 +48,9 @@ return {
 			end,
 			-- Customize formatters
 			formatters = {
+				-- Prefer the project's venv copy (matches pre-commit); falls back to Mason/PATH
+				black = { prefer_local = ".venv/bin" },
+				isort = { prefer_local = ".venv/bin" },
 				shfmt = {
 					prepend_args = { "-i", "3" },
 				},

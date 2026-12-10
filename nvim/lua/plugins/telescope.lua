@@ -42,12 +42,11 @@ local yank_preview_lines = function(prompt_bufnr)
 	vim.fn.setreg("+", text)
 end
 
--- instead of needing this for a map require('telescope.builtin').buffers()
--- you can use_builtin(function(b) b.buffers() end)
-local use_builtin = function(visit)
+-- open a builtin picker rooted at the effective cwd. getcwd() honors buffer > window > tab > global,
+-- so :bcd is respected.
+local cwd_picker = function(name, opts)
 	return function()
-		local builtin = require("telescope.builtin")
-		visit(builtin)
+		require("telescope.builtin")[name](vim.tbl_extend("force", { cwd = vim.fn.getcwd() }, opts or {}))
 	end
 end
 
@@ -62,36 +61,12 @@ return {
 		},
 		keys = {
 			{ "<leader>b", "<cmd>lua require('telescope.builtin').buffers()<cr>", desc = "Buffers" },
-			{ "<leader>f", "<cmd>lua require('telescope.builtin').find_files()<cr>", desc = "Find Files" },
+			{ "<leader>f", cwd_picker("find_files"), desc = "Find Files" },
 
-			{
-				"<leader>g",
-				use_builtin(function(b)
-					b.grep_string()
-				end),
-				desc = "Grep",
-			},
-			{
-				"<leader>gg",
-				use_builtin(function(b)
-					b.grep_string({ grep_open_files = true })
-				end),
-				desc = "Grep Buffers",
-			},
-			{
-				"<leader>G",
-				use_builtin(function(b)
-					b.live_grep()
-				end),
-				desc = "Live Grep",
-			},
-			{
-				"<leader>GG",
-				use_builtin(function(b)
-					b.live_grep({ grep_open_files = true })
-				end),
-				desc = "Live Grep Buffers",
-			},
+			{ "<leader>g", cwd_picker("grep_string"), desc = "Grep" },
+			{ "<leader>gg", cwd_picker("grep_string", { grep_open_files = true }), desc = "Grep Buffers" },
+			{ "<leader>G", cwd_picker("live_grep"), desc = "Live Grep" },
+			{ "<leader>GG", cwd_picker("live_grep", { grep_open_files = true }), desc = "Live Grep Buffers" },
 
 			{
 				"<leader>gR",
@@ -104,8 +79,8 @@ return {
 			},
 
 			{ "<leader>fr", "<cmd>Telescope oldfiles<cr>", desc = "Recent" },
-			{ "<leader>gc", "<Cmd>Telescope git_commits<CR>", desc = "commits" },
-			{ "<leader>gs", "<Cmd>Telescope git_status<CR>", desc = "status" },
+			{ "<leader>gc", cwd_picker("git_commits"), desc = "commits" },
+			{ "<leader>gs", cwd_picker("git_status"), desc = "status" },
 			{ "<leader>hc", "<cmd>Telescope commands<cr>", desc = "Commands" },
 			{ "<leader>hf", "<cmd>Telescope filetypes<cr>", desc = "File Types" },
 			{ "<leader>hh", "<cmd>Telescope help_tags<cr>", desc = "Help Pages" },

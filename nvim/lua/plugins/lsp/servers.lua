@@ -86,11 +86,32 @@ local servers = {
 	},
 
 	-- python
-	pyright = {},
+	pyright = {
+		-- Use the project's .venv interpreter when there is one (e.g. created by `uv sync`).
+		-- Without a .venv, or in single-file mode with no root_dir, the settings are left
+		-- alone so pyright falls back to the python on PATH / the activated venv.
+		before_init = function(_, config)
+			if not config.root_dir then
+				return
+			end
+			local python = vim.fs.joinpath(config.root_dir, ".venv", "bin", "python")
+			if vim.uv.fs_stat(python) then
+				config.settings = vim.tbl_deep_extend("force", config.settings or {}, {
+					python = { pythonPath = python },
+				})
+			end
+		end,
+	},
 	ruff = {},
 
 	-- R lang
-	r_language_server = {},
+	r_language_server = {
+		settings = {
+			r = {
+				lsp = { diagnostics = true },
+			},
+		},
+	},
 
 	-- terraform infranstructure lang
 	terraformls = {},

@@ -23,3 +23,27 @@ vim.api.nvim_create_user_command("FormatEnable", function()
 end, {
 	desc = "Enable autoformat-on-save",
 })
+
+-- :PRComments [number] [unresolved]
+local pr_comment_flags = { "unresolved" }
+vim.api.nvim_create_user_command("PRComments", function(opts)
+	local args = {}
+	for _, word in ipairs(opts.fargs) do
+		if tonumber(word) then
+			args.number = tonumber(word)
+		elseif word == "unresolved" then
+			args.unresolved_only = true
+		else
+			return vim.notify("PRComments: unknown argument '" .. word .. "'", vim.log.levels.ERROR)
+		end
+	end
+	require("util.pr").show(args)
+end, {
+	nargs = "*",
+	complete = function(lead)
+		return vim.tbl_filter(function(flag)
+			return vim.startswith(flag, lead)
+		end, pr_comment_flags)
+	end,
+	desc = "Show PR comments and threads in Trouble: [number] [unresolved] (defaults to current branch's PR)",
+})

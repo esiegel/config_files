@@ -22,6 +22,7 @@ export PATH="$HB/opt/python@3/libexec/bin:$HOME/Library/Python/3.10/bin:$PATH"
 # Need to set virtualenv default home before plugins
 export WORKON_HOME="~/.virtualenvs"
 export VIRTUALENVWRAPPER_PYTHON="$HB/bin/python3"
+export VIRTUAL_ENV_DISABLE_PROMPT=1
 
 # Custom plugins may be added to ~/.oh-my-zsh/custom/plugins/
 plugins=(git-extras pip virtualenvwrapper golang)
@@ -936,6 +937,21 @@ fi
 ############## Claude
 
 export ANTHROPIC_MODEL='sonnet'
+
+############## MISE Activation
+
+eval "$(mise activate zsh)"
+
+############## VIRTUALENV PROMPT HANDLING
+
+# when launching a terminal within neovim, the system python will be first in the path
+# This updates the path
+if [[ -n $VIRTUAL_ENV ]]; then
+  path=("$VIRTUAL_ENV/bin" ${path:#$VIRTUAL_ENV/bin})
+fi
+
+# Prepend the activate virtual env to the prompt
+PROMPT='${VIRTUAL_ENV:+(${VIRTUAL_ENV:h:t})} '$PROMPT
 
 ############## END
 #
