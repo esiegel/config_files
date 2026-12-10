@@ -1,0 +1,741 @@
+-- GitHub PR helpers.
+--
+-- Two independent halves:
+--   1. Fetching: M.fetch / M.parse pull and normalize PR comments + threads (no UI).
+--   2. UI:       M.build_items / M.show render them in a Trouble window.
+--
+-- Fetching shells out to `gh` (the same CLI octo.nvim depends on and
+-- authenticates through) rather than octo's internals, which are not a stable API.
+
+local M = {}
+
+-- ---------------------------------------------------------------------------
+-- Fetching
+-- ---------------------------------------------------------------------------
+
+---@class PRComment
+---@field id string
+---@field author string
+---@field body string
+---@field created_at string
+---@field url string
+---@field kind "issue"|"review"|"thread"  where the comment lives
+---@field state? string                   review state (APPROVED, ...) for kind="review"
+---@field diff_hunk? string               diff context, for kind="thread"
+
+---@class PRThread
+---@field id string
+---@field path string
+---@field line? integer
+---@field resolved boolean
+---@field outdated boolean
+---@field comments PRComment[]  root comment first, then replies in order
+
+---@class PRData
+---@field number integer
+---@field title string
+---@field url string
+---@field comments PRComment[]  top-level PR conversation comments + review summaries (flat)
+---@field threads PRThread[]    inline review threads
+---@field truncated boolean     true if any list had more than MAX_PAGES pages and was cut off
+
+local PAGE_SIZE = 100
+local MAX_PAGES = 10 -- per list; PAGE_SIZE * MAX_PAGES items at most
+
+local PAGE_INFO = "pageInfo { hasNextPage endCursor }"
+local COMMENT_NODES = "nodes { id author { login } body createdAt url }"
+-- Review-thread comments also carry the diff they were left on (IssueComment has no such field)
+local THREAD_COMMENT_NODES = "nodes { id author { login } body createdAt url diffHunk }"
+
+-- The three PR-level lists, each paginated independently. `%s` in PR_QUERY is
+-- replaced with one of these.
+local CONNECTIONS = {
+	comments = string.format("comments(first: %d, after: $cursor) { %s %s }", PAGE_SIZE, PAGE_INFO, COMMENT_NODES),
+	reviews = string.format(
+		"reviews(first: %d, after: $cursor) { %s nodes { id author { login } body state createdAt url } }",
+		PAGE_SIZE,
+		PAGE_INFO
+	),
+	reviewThreads = string.format(
+		[[reviewThreads(first: %d, after: $cursor) {
+        %s
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: %d) { %s %s }
+        }
+      }]],
+		PAGE_SIZE,
+		PAGE_INFO,
+		PAGE_SIZE,
+		PAGE_INFO,
+		THREAD_COMMENT_NODES
+	),
+}
+
+local PR_QUERY = [[
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      url
+      %s
+    }
+  }
+}
+]]
+
+-- Further pages of the comments inside one (very long) review thread
+local THREAD_COMMENTS_QUERY = string.format(
+	[[
+query($id: ID!, $cursor: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: %d, after: $cursor) { %s %s }
+    }
+  }
+}
+]],
+	PAGE_SIZE,
+	PAGE_INFO,
+	THREAD_COMMENT_NODES
+)
+
+---Run a command asynchronously and hand back parsed stdout.
+---@param cmd string[]
+---@param cb fun(out?: string, err?: string)
+local function run(cmd, cb)
+	local ok, err = pcall(vim.system, cmd, { text = true }, function(res)
+		vim.schedule(function()
+			if res.code ~= 0 then
+				cb(nil, vim.trim(res.stderr ~= "" and res.stderr or res.stdout))
+			else
+				cb(res.stdout)
+			end
+		end)
+	end)
+	if not ok then
+		cb(nil, tostring(err))
+	end
+end
+
+local function author(node)
+	return node.author and node.author.login or "ghost"
+end
+
+---@return PRComment
+local function to_comment(node, kind)
+	return {
+		id = node.id,
+		author = author(node),
+		body = node.body or "",
+		created_at = node.createdAt,
+		url = node.url,
+		kind = kind,
+		state = node.state,
+		diff_hunk = node.diffHunk,
+	}
+end
+
+---Normalize raw GraphQL nodes into PRData.
+---@param raw {number: integer, title: string, url: string, comments: table[], reviews: table[], threads: table[], truncated?: boolean}
+---  threads[i].comments is a plain array of comment nodes
+---@return PRData
+function M.parse(raw)
+	local comments = {}
+	for _, n in ipairs(raw.comments) do
+		table.insert(comments, to_comment(n, "issue"))
+	end
+	for _, n in ipairs(raw.reviews) do
+		-- Reviews with no body are just containers for inline comments (shown as threads)
+		if n.body and n.body ~= "" then
+			table.insert(comments, to_comment(n, "review"))
+		end
+	end
+	table.sort(comments, function(a, b)
+		return a.created_at < b.created_at
+	end)
+
+	local threads = {}
+	for _, t in ipairs(raw.threads) do
+		local thread_comments = {}
+		for _, n in ipairs(t.comments) do
+			table.insert(thread_comments, to_comment(n, "thread"))
+		end
+		if #thread_comments > 0 then
+			table.insert(threads, {
+				id = t.id,
+				path = t.path,
+				-- `line` is nil for outdated threads; fall back to where it was originally
+				line = t.line or t.originalLine,
+				resolved = t.isResolved,
+				outdated = t.isOutdated,
+				comments = thread_comments,
+			})
+		end
+	end
+
+	return {
+		number = raw.number,
+		title = raw.title,
+		url = raw.url,
+		comments = comments,
+		threads = threads,
+		truncated = raw.truncated or false,
+	}
+end
+
+---Run a GraphQL query via gh. Numbers are sent typed (-F); strings as-is (-f)
+---so that e.g. a repo named "123" is not coerced to an int.
+---@param query string
+---@param vars table<string, string|number>
+---@param cb fun(data?: table, err?: string)
+local function gql(query, vars, cb)
+	local cmd = { "gh", "api", "graphql", "-f", "query=" .. query }
+	for k, v in pairs(vars) do
+		vim.list_extend(cmd, { type(v) == "number" and "-F" or "-f", k .. "=" .. v })
+	end
+	run(cmd, function(out, err)
+		if not out then
+			return cb(nil, err)
+		end
+		local ok, decoded = pcall(vim.json.decode, out, { luanil = { object = true, array = true } })
+		if not ok or type(decoded) ~= "table" or not decoded.data then
+			return cb(nil, "Unexpected response from GitHub")
+		end
+		cb(decoded.data)
+	end)
+end
+
+---Follow a connection's cursor, collecting nodes, for at most MAX_PAGES pages.
+---`vars.cursor` may be preset to resume part-way through a connection.
+---@param query string
+---@param vars table
+---@param get_conn fun(data: table): table?  extracts the connection from the response
+---@param cb fun(nodes?: table[], err?: string, capped?: boolean)  capped = more pages existed
+local function paginate(query, vars, get_conn, cb)
+	local nodes, page = {}, 0
+	local function step()
+		gql(query, vars, function(data, err)
+			if not data then
+				return cb(nil, err)
+			end
+			local conn = get_conn(data)
+			if not conn then
+				return cb(nil, "Could not read results from GitHub response")
+			end
+			vim.list_extend(nodes, conn.nodes)
+			page = page + 1
+			if not conn.pageInfo.hasNextPage then
+				return cb(nodes, nil, false)
+			end
+			if page >= MAX_PAGES then
+				return cb(nodes, nil, true)
+			end
+			vars.cursor = conn.pageInfo.endCursor
+			step()
+		end)
+	end
+	step()
+end
+
+---Fetch the rest of any thread whose first page of comments was full.
+---@param threads table[]  raw thread nodes, each with comments = {pageInfo, nodes}
+---@param cb fun(threads?: table[], err?: string, capped?: boolean)
+local function complete_threads(threads, cb)
+	local capped = false
+	local function step(i)
+		local t = threads[i]
+		if not t then
+			return cb(threads, nil, capped)
+		end
+		local first = t.comments
+		t.comments = first.nodes -- flatten to a plain array for parse()
+		if not first.pageInfo.hasNextPage then
+			return step(i + 1)
+		end
+		paginate(THREAD_COMMENTS_QUERY, { id = t.id, cursor = first.pageInfo.endCursor }, function(data)
+			return data.node and data.node.comments
+		end, function(more, err, more_capped)
+			if not more then
+				return cb(nil, err)
+			end
+			vim.list_extend(t.comments, more)
+			capped = capped or more_capped
+			step(i + 1)
+		end)
+	end
+	step(1)
+end
+
+---Fetch every page (up to MAX_PAGES each) of a PR's comments, reviews and threads.
+local function fetch_pr(owner, name, number, cb)
+	local base = { owner = owner, name = name, number = number }
+	local raw = { truncated = false }
+
+	local function list(field, next_step)
+		paginate(PR_QUERY:format(CONNECTIONS[field]), vim.deepcopy(base), function(data)
+			local pr = data.repository and data.repository.pullRequest
+			if pr then
+				raw.number, raw.title, raw.url = pr.number, pr.title, pr.url
+			end
+			return pr and pr[field]
+		end, function(nodes, err, capped)
+			if not nodes then
+				return cb(nil, err)
+			end
+			raw.truncated = raw.truncated or capped
+			next_step(nodes)
+		end)
+	end
+
+	list("comments", function(comments)
+		raw.comments = comments
+		list("reviews", function(reviews)
+			raw.reviews = reviews
+			list("reviewThreads", function(threads)
+				complete_threads(threads, function(done, err, capped)
+					if not done then
+						return cb(nil, err)
+					end
+					raw.threads = done
+					raw.truncated = raw.truncated or capped
+					cb(M.parse(raw))
+				end)
+			end)
+		end)
+	end)
+end
+
+---Fetch all comments and threads of a PR (up to MAX_PAGES pages per list).
+---@param opts? {number?: integer}  PR number; defaults to the PR of the current branch
+---@param cb fun(data?: PRData, err?: string)
+function M.fetch(opts, cb)
+	opts = opts or {}
+
+	run({ "gh", "repo", "view", "--json", "owner,name" }, function(out, err)
+		if not out then
+			return cb(nil, err)
+		end
+		local repo = vim.json.decode(out)
+		if opts.number then
+			return fetch_pr(repo.owner.login, repo.name, opts.number, cb)
+		end
+		run({ "gh", "pr", "view", "--json", "number" }, function(pr_out, pr_err)
+			if not pr_out then
+				return cb(nil, pr_err)
+			end
+			fetch_pr(repo.owner.login, repo.name, vim.json.decode(pr_out).number, cb)
+		end)
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Trouble UI
+--
+-- Layout:
+--   * PR conversation comments / review summaries: flat, top-level items
+--   * Inline review threads: the root comment is a top-level item with the
+--     replies nested beneath it (Trouble builds the tree from `item.parent`)
+-- ---------------------------------------------------------------------------
+
+local SOURCE = "pr_comments"
+
+-- Items for the source to hand to Trouble; replaced on every :PRComments
+local current = {} ---@type trouble.Item[]
+
+---First line of a body, trimmed, for the one-line tree view
+local function summarize(body)
+	local line = vim.split(body, "\n", { plain = true, trimempty = true })[1] or ""
+	return vim.trim(line)
+end
+
+local function git_root()
+	local out = vim.fn.systemlist({ "git", "rev-parse", "--show-toplevel" })
+	return vim.v.shell_error == 0 and out[1] or vim.fn.getcwd()
+end
+
+---Convert fetched PR data into Trouble items.
+---@param pr PRData
+---@return trouble.Item[]
+function M.build_items(pr)
+	local Item = require("trouble.item")
+	local root = git_root()
+	local items = {}
+	local order = 0
+
+	local function add(comment, extra, parent)
+		order = order + 1
+		extra.comment = comment
+		local file = extra.path and (root .. "/" .. extra.path) or ("PR #" .. pr.number)
+		local item = Item.new({
+			source = SOURCE,
+			filename = file,
+			pos = { extra.line or 1, 0 },
+			parent = parent,
+			item = vim.tbl_extend("force", {
+				author = comment.author,
+				text = summarize(comment.body),
+				body = comment.body,
+				url = comment.url,
+				kind = comment.kind,
+				order = order,
+				-- Trouble resolves {fields} against item.item
+				tag = extra.tag or "",
+				location = extra.path and (extra.path .. ":" .. (extra.line or "?")) or "",
+			}, extra),
+		})
+		table.insert(items, item)
+		return item
+	end
+
+	for _, c in ipairs(pr.comments) do
+		add(c, { tag = c.state and ("[" .. c.state .. "]") or "" })
+	end
+
+	for _, t in ipairs(pr.threads) do
+		local tags = {}
+		if t.resolved then
+			table.insert(tags, "resolved")
+		end
+		if t.outdated then
+			table.insert(tags, "outdated")
+		end
+		local tag = #tags > 0 and ("[" .. table.concat(tags, ", ") .. "]") or ""
+
+		local root_item
+		for i, c in ipairs(t.comments) do
+			if i == 1 then
+				root_item = add(c, { path = t.path, line = t.line, tag = tag, thread = t })
+			else
+				add(c, { path = t.path, line = t.line, thread = t }, root_item)
+			end
+		end
+	end
+
+	return items
+end
+
+---Trouble source definition (registered lazily, see ensure_source)
+local source = {
+	config = {
+		modes = {
+			[SOURCE] = {
+				desc = "PR comments",
+				source = SOURCE,
+				title = "{hl:Title}PR Comments{hl} {count}",
+				groups = {}, -- no grouping: top-level comments stay flat
+				flatten = false, -- nest replies under their thread root
+				sort = { "order" },
+				format = "{author:Identifier} {text} {tag:Comment} {location:Comment}",
+				focus = true,
+				win = { position = "bottom", size = 15 },
+				keys = {
+					["<cr>"] = {
+						action = function(_, ctx)
+							M.open_item(ctx.item)
+						end,
+						desc = "Jump to comment (or open in browser)",
+					},
+					o = {
+						action = function(_, ctx)
+							if ctx.item and ctx.item.url then
+								vim.ui.open(ctx.item.url)
+							end
+						end,
+						desc = "Open comment in browser",
+					},
+					K = {
+						action = function(_, ctx)
+							M.open_detail(ctx.item)
+						end,
+						desc = "Show full thread (markdown)",
+					},
+				},
+			},
+		},
+	},
+	get = function(cb)
+		cb(current)
+	end,
+}
+
+local function ensure_source()
+	local sources = require("trouble.sources")
+	if not sources.sources[SOURCE] then
+		sources.register(SOURCE, source)
+	end
+end
+
+---A normal (file) window to jump into, so we never land in Trouble or the detail buffer.
+local function find_edit_win()
+	for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		local cfg = vim.api.nvim_win_get_config(win)
+		if cfg.relative == "" and vim.bo[vim.api.nvim_win_get_buf(win)].buftype == "" then
+			return win
+		end
+	end
+end
+
+---Jump to the file/line for inline comments, else open the comment in a browser.
+---@param item trouble.Item
+function M.open_item(item)
+	if not item then
+		return
+	end
+	if item.kind == "thread" and vim.uv.fs_stat(item.filename) then
+		local win = find_edit_win()
+		if win then
+			vim.api.nvim_set_current_win(win)
+		end
+		vim.cmd.edit(vim.fn.fnameescape(item.filename))
+		vim.api.nvim_win_set_cursor(0, { math.max(item.pos[1], 1), 0 })
+		vim.cmd("normal! zz")
+		return
+	end
+	if item.url then
+		vim.ui.open(item.url)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Markdown rendering (pure: no buffers/windows, so it can be tested headless)
+-- ---------------------------------------------------------------------------
+
+---"2026-01-03T14:02:11Z" -> "2026-01-03 14:02 UTC"
+local function fmt_time(iso)
+	local date, time = (iso or ""):match("^(%d+-%d+-%d+)T(%d+:%d+)")
+	return date and (date .. " " .. time .. " UTC") or (iso or "")
+end
+
+local function body_lines(body)
+	return vim.split((body or ""):gsub("\r", ""), "\n", { plain = true })
+end
+
+---@param c PRComment
+---@param reply? boolean  prefix with a reply arrow
+---@return string[]
+function M.render_comment_lines(c, reply)
+	local head = string.format("%s**%s** · %s", reply and "↳ " or "", c.author, fmt_time(c.created_at))
+	if c.state then
+		head = head .. "  `" .. c.state .. "`"
+	end
+	local lines = { head, "" }
+	vim.list_extend(lines, body_lines(c.body))
+	return lines
+end
+
+---Render an inline review thread: location, diff context, then root + replies.
+---@param t PRThread
+---@return string[] lines
+---@return {row: integer, count: integer, path: string}? hunk  0-indexed first row and line count of the hunk body
+function M.render_thread_lines(t)
+	local head = string.format("# %s:%s", t.path, t.line or "?")
+	if t.resolved then
+		head = head .. "  `resolved`"
+	end
+	if t.outdated then
+		head = head .. "  `outdated`"
+	end
+	local lines = { head, "" }
+
+	local hunk = t.comments[1] and t.comments[1].diff_hunk
+	local hunk_pos
+	if hunk and hunk ~= "" then
+		vim.list_extend(lines, { "````diff" })
+		local hunk_lines = body_lines(hunk)
+		hunk_pos = { row = #lines, count = #hunk_lines, path = t.path }
+		vim.list_extend(lines, hunk_lines)
+		vim.list_extend(lines, { "````", "" })
+	end
+
+	for i, c in ipairs(t.comments) do
+		if i > 1 then
+			vim.list_extend(lines, { "", "---", "" })
+		end
+		vim.list_extend(lines, M.render_comment_lines(c, i > 1))
+	end
+	return lines, hunk_pos
+end
+
+---Render a top-level (PR conversation / review) comment.
+---@param c PRComment
+---@return string[]
+function M.render_top_level_lines(c)
+	local lines = { c.kind == "review" and "# Review" or "# PR conversation", "" }
+	vim.list_extend(lines, M.render_comment_lines(c))
+	return lines
+end
+
+-- ---------------------------------------------------------------------------
+-- Diff hunk syntax highlighting
+-- ---------------------------------------------------------------------------
+
+local hunk_ns = vim.api.nvim_create_namespace("pr_diff_hunk")
+
+---Highlight a rendered diff hunk with the syntax of the file it came from, layered
+---over diff-style line backgrounds. The hunk's +/-/space prefix is stripped before
+---parsing, and highlights are shifted one column to compensate. Silently does
+---nothing for a file type with no treesitter parser.
+---@param buf integer
+---@param hunk {row: integer, count: integer, path: string}
+function M.highlight_hunk(buf, hunk)
+	vim.api.nvim_buf_clear_namespace(buf, hunk_ns, 0, -1)
+	local lines = vim.api.nvim_buf_get_lines(buf, hunk.row, hunk.row + hunk.count, false)
+
+	-- line backgrounds + prefix colors, like the diff view on GitHub
+	local code = {}
+	for i, line in ipairs(lines) do
+		local row = hunk.row + i - 1
+		local prefix = line:sub(1, 1)
+		local group = ({ ["+"] = "DiffAdd", ["-"] = "DiffDelete", ["@"] = "DiffChange" })[prefix]
+		if group then
+			vim.api.nvim_buf_set_extmark(buf, hunk_ns, row, 0, { line_hl_group = group, priority = 90 })
+		end
+		-- keep rows aligned with the buffer; "@@" headers and "\ No newline" markers are not code
+		code[i] = (prefix == "@" or prefix == "\\") and "" or line:sub(2)
+	end
+
+	local ft = vim.filetype.match({ filename = hunk.path })
+	local lang = ft and vim.treesitter.language.get_lang(ft)
+	if not lang or not pcall(vim.treesitter.language.add, lang) then
+		return
+	end
+	local text = table.concat(code, "\n")
+	local ok, parser = pcall(vim.treesitter.get_string_parser, text, lang)
+	-- query.get throws if the parser and its queries are out of sync; fall back to backgrounds only
+	local q_ok, query = pcall(vim.treesitter.query.get, lang, "highlights")
+	if not ok or not q_ok or not query then
+		return
+	end
+	local trees = parser:parse()
+	if not trees or not trees[1] then
+		return
+	end
+
+	for id, node in query:iter_captures(trees[1]:root(), text) do
+		local name = query.captures[id]
+		if name ~= "spell" and name ~= "nospell" then
+			local sr, sc, er, ec = node:range()
+			-- +1 column for the diff prefix character
+			pcall(vim.api.nvim_buf_set_extmark, buf, hunk_ns, hunk.row + sr, sc + 1, {
+				end_row = hunk.row + er,
+				end_col = ec + 1,
+				hl_group = "@" .. name .. "." .. lang,
+				priority = 120,
+			})
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Detail buffer
+-- ---------------------------------------------------------------------------
+
+local detail_win ---@type integer?
+
+-- Parsed as markdown; also the only filetype render-markdown.nvim is enabled for (see plugins/markdown.lua)
+local DETAIL_FT = "pr_comment"
+vim.treesitter.language.register("markdown", DETAIL_FT)
+
+---Show the whole thread (or comment) for a Trouble item as markdown in a split.
+---q closes (returning to Trouble), o opens in the browser, <cr> jumps to the code.
+---@param item trouble.Item
+function M.open_detail(item)
+	if not item or not item.comment then
+		return
+	end
+	local lines, hunk
+	if item.thread then
+		lines, hunk = M.render_thread_lines(item.thread)
+	else
+		lines = M.render_top_level_lines(item.comment)
+	end
+	local url = (item.thread and item.thread.comments[1] or item.comment).url
+
+	local trouble_win = vim.api.nvim_get_current_win()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	-- Own filetype so render-markdown only styles these (immutable) buffers, not real .md files
+	vim.bo[buf].filetype = DETAIL_FT
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].modifiable = false
+	pcall(vim.treesitter.start, buf, "markdown")
+	if hunk then
+		M.highlight_hunk(buf, hunk)
+	end
+
+	if detail_win and vim.api.nvim_win_is_valid(detail_win) then
+		vim.api.nvim_win_set_buf(detail_win, buf)
+		vim.api.nvim_set_current_win(detail_win)
+	else
+		-- Split off a file window so the detail sits to the right, above the bottom Trouble window
+		local edit = find_edit_win()
+		if edit then
+			vim.api.nvim_set_current_win(edit)
+		end
+		vim.cmd(("vertical belowright %dnew"):format(math.floor(vim.o.columns * 0.45)))
+		detail_win = vim.api.nvim_get_current_win()
+		vim.api.nvim_win_set_buf(detail_win, buf)
+	end
+	vim.wo[detail_win].wrap = true
+	vim.wo[detail_win].linebreak = true
+	vim.wo[detail_win].number = false
+	vim.wo[detail_win].signcolumn = "no"
+
+	local function map(lhs, fn, desc)
+		vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, desc = desc })
+	end
+	map("q", function()
+		if detail_win and vim.api.nvim_win_is_valid(detail_win) then
+			vim.api.nvim_win_close(detail_win, true)
+		end
+		detail_win = nil
+		if vim.api.nvim_win_is_valid(trouble_win) then
+			vim.api.nvim_set_current_win(trouble_win)
+		end
+	end, "Close thread")
+	map("o", function()
+		if url then
+			vim.ui.open(url)
+		end
+	end, "Open in browser")
+	map("<cr>", function()
+		M.open_item(item)
+	end, "Jump to code")
+end
+
+---Drop resolved review threads. Top-level PR/review comments can't be resolved, so they stay.
+---@param pr PRData
+---@return PRData
+function M.only_unresolved(pr)
+	local out = vim.tbl_extend("force", {}, pr)
+	out.threads = vim.tbl_filter(function(t)
+		return not t.resolved
+	end, pr.threads)
+	return out
+end
+
+---Fetch comments for a PR and show them in a Trouble window.
+---@param opts? {number?: integer, unresolved_only?: boolean}
+function M.show(opts)
+	opts = opts or {}
+	vim.notify("Fetching PR comments...", vim.log.levels.INFO)
+	M.fetch(opts, function(pr, err)
+		if not pr then
+			return vim.notify("PRComments: " .. (err or "unknown error"), vim.log.levels.ERROR)
+		end
+		if pr.truncated then
+			vim.notify("PRComments: too many items (page limit hit); output is truncated", vim.log.levels.WARN)
+		end
+		if opts.unresolved_only then
+			pr = M.only_unresolved(pr)
+		end
+		ensure_source()
+		current = M.build_items(pr)
+		require("trouble").open({ mode = SOURCE, new = false, refresh = true })
+		require("trouble").refresh({ mode = SOURCE })
+	end)
+end
+
+return M
