@@ -572,7 +572,7 @@ uniq_ordered() {
 ############## GIT HELPERS
 
 # modified files
-alias modified_files="git ls-files -m -o -X .gitignore -X ~/.gitignore"
+alias modified_files="git ls-files -m -o --exclude-standard -X ~/.gitignore"
 
 # find recent files committed
 recent_changes() {
