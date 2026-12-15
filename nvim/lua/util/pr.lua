@@ -335,8 +335,9 @@ end
 --
 -- Layout:
 --   * PR conversation comments / review summaries: flat, top-level items
---   * Inline review threads: the root comment is a top-level item with the
---     replies nested beneath it (Trouble builds the tree from `item.parent`)
+--   * Inline review threads: a file node per path, with each thread's root
+--     comment beneath it and the replies nested under that (Trouble builds the
+--     tree from `item.parent`)
 -- ---------------------------------------------------------------------------
 
 local SOURCE = "pr_comments"
@@ -369,6 +370,7 @@ function M.build_items(pr)
 		extra.comment = comment
 		local file = extra.path and (root .. "/" .. extra.path) or ("PR #" .. pr.number)
 		local item = Item.new({
+			id = SOURCE .. ":" .. order, -- Trouble keys fold state on node ids
 			source = SOURCE,
 			filename = file,
 			pos = { extra.line or 1, 0 },
@@ -393,22 +395,65 @@ function M.build_items(pr)
 		add(c, { tag = c.state and ("[" .. c.state .. "]") or "" })
 	end
 
+	-- Group threads by file (files in order of first appearance, threads by line)
+	local files, by_path = {}, {}
 	for _, t in ipairs(pr.threads) do
-		local tags = {}
-		if t.resolved then
-			table.insert(tags, "resolved")
+		local group = by_path[t.path]
+		if not group then
+			group = { path = t.path, threads = {} }
+			by_path[t.path] = group
+			table.insert(files, group)
 		end
-		if t.outdated then
-			table.insert(tags, "outdated")
-		end
-		local tag = #tags > 0 and ("[" .. table.concat(tags, ", ") .. "]") or ""
+		table.insert(group.threads, t)
+	end
 
-		local root_item
-		for i, c in ipairs(t.comments) do
-			if i == 1 then
-				root_item = add(c, { path = t.path, line = t.line, tag = tag, thread = t })
-			else
-				add(c, { path = t.path, line = t.line, thread = t }, root_item)
+	for _, group in ipairs(files) do
+		table.sort(group.threads, function(a, b)
+			return (a.line or 0) < (b.line or 0)
+		end)
+		order = order + 1
+		local all_resolved = vim.iter(group.threads):all(function(t)
+			return t.resolved
+		end)
+		local file_item = Item.new({
+			id = SOURCE .. ":" .. order,
+			source = SOURCE,
+			filename = root .. "/" .. group.path,
+			pos = { 1, 0 },
+			item = {
+				author = "",
+				text = group.path,
+				kind = "file",
+				resolved = all_resolved,
+				is_root = true,
+				order = order,
+				tag = "(" .. #group.threads .. ")",
+				location = "",
+			},
+		})
+		table.insert(items, file_item)
+
+		for _, t in ipairs(group.threads) do
+			local tags = {}
+			if t.outdated then
+				table.insert(tags, "outdated")
+			end
+			local tag = #tags > 0 and ("[" .. table.concat(tags, ", ") .. "]") or ""
+
+			local root_item
+			for i, c in ipairs(t.comments) do
+				if i == 1 then
+					root_item = add(c, {
+						path = t.path,
+						line = t.line,
+						tag = tag,
+						thread = t,
+						resolved = t.resolved,
+						is_root = true,
+					}, file_item)
+				else
+					add(c, { path = t.path, line = t.line, thread = t, resolved = t.resolved }, root_item)
+				end
 			end
 		end
 	end
@@ -427,15 +472,39 @@ local source = {
 				groups = {}, -- no grouping: top-level comments stay flat
 				flatten = false, -- nest replies under their thread root
 				sort = { "order" },
-				format = "{author:Identifier} {text} {tag:Comment} {location:Comment}",
+				format = "{status}{author:Identifier} {text} {tag:Comment} {location:Comment}",
+				formatters = {
+					-- ✓ on resolved threads (and files whose threads are all resolved), ○ on open ones
+					status = function(ctx)
+						local it = ctx.item.item
+						if not it.is_root then
+							return ""
+						end
+						if it.resolved then
+							return { text = "✓ ", hl = "DiagnosticOk" }
+						end
+						return { text = "○ ", hl = "DiagnosticWarn" }
+					end,
+					-- dim everything in a resolved thread
+					text = function(ctx)
+						if ctx.item.item.resolved then
+							return { text = ctx.item.text, hl = "Comment" }
+						end
+						return ctx.item.text
+					end,
+				},
 				focus = true,
 				win = { position = "bottom", size = 15 },
 				keys = {
+					["<tab>"] = { action = "fold_toggle", desc = "Toggle fold" },
 					["<cr>"] = {
-						action = function(_, ctx)
+						action = function(view, ctx)
+							if ctx.item and ctx.item.kind == "file" and ctx.node then
+								return view:fold(ctx.node, { action = "toggle" })
+							end
 							M.open_item(ctx.item)
 						end,
-						desc = "Jump to comment (or open in browser)",
+						desc = "Toggle file fold / jump to comment (or open in browser)",
 					},
 					o = {
 						action = function(_, ctx)
@@ -733,7 +802,13 @@ function M.show(opts)
 		end
 		ensure_source()
 		current = M.build_items(pr)
-		require("trouble").open({ mode = SOURCE, new = false, refresh = true })
+		local view = require("trouble").open({ mode = SOURCE, new = false, refresh = true })
+		if view then
+			-- Top level visible (depth 1); file nodes folded so their threads are hidden. Level 0 would hide every row.
+			view:wait(function()
+				view:fold_level({ level = 1 })
+			end)
+		end
 		require("trouble").refresh({ mode = SOURCE })
 	end)
 end
