@@ -27,6 +27,7 @@ local M = {}
 ---@field id string
 ---@field path string
 ---@field line? integer
+---@field start_line? integer  first line of a multi-line comment
 ---@field resolved boolean
 ---@field outdated boolean
 ---@field comments PRComment[]  root comment first, then replies in order
@@ -60,7 +61,7 @@ local CONNECTIONS = {
 		[[reviewThreads(first: %d, after: $cursor) {
         %s
         nodes {
-          id isResolved isOutdated path line originalLine
+          id isResolved isOutdated path line originalLine startLine originalStartLine
           comments(first: %d) { %s %s }
         }
       }]],
@@ -168,6 +169,7 @@ function M.parse(raw)
 				path = t.path,
 				-- `line` is nil for outdated threads; fall back to where it was originally
 				line = t.line or t.originalLine,
+				start_line = t.startLine or t.originalStartLine,
 				resolved = t.isResolved,
 				outdated = t.isOutdated,
 				comments = thread_comments,
@@ -590,15 +592,29 @@ function M.render_comment_lines(c, reply)
 		head = head .. "  `" .. c.state .. "`"
 	end
 	local lines = { head, "" }
-	vim.list_extend(lines, body_lines(c.body))
+	local in_suggestion = false
+	for _, l in ipairs(body_lines(c.body)) do
+		if not in_suggestion and l:match("^%s*```+%s*suggestion") then
+			-- show GitHub suggestions as an added-lines diff
+			in_suggestion = true
+			table.insert(lines, "```diff")
+		elseif in_suggestion and l:match("^%s*```+%s*$") then
+			in_suggestion = false
+			table.insert(lines, "```")
+		else
+			table.insert(lines, in_suggestion and ("+" .. l) or l)
+		end
+	end
 	return lines
 end
 
 ---Render an inline review thread: location, diff context, then root + replies.
 ---@param t PRThread
+---@param opts? {hunk?: boolean}  hunk=false omits the diff context (default true)
 ---@return string[] lines
 ---@return {row: integer, count: integer, path: string}? hunk  0-indexed first row and line count of the hunk body
-function M.render_thread_lines(t)
+function M.render_thread_lines(t, opts)
+	opts = opts or {}
 	local head = string.format("# %s:%s", t.path, t.line or "?")
 	if t.resolved then
 		head = head .. "  `resolved`"
@@ -610,7 +626,7 @@ function M.render_thread_lines(t)
 
 	local hunk = t.comments[1] and t.comments[1].diff_hunk
 	local hunk_pos
-	if hunk and hunk ~= "" then
+	if opts.hunk ~= false and hunk and hunk ~= "" then
 		vim.list_extend(lines, { "````diff" })
 		local hunk_lines = body_lines(hunk)
 		hunk_pos = { row = #lines, count = #hunk_lines, path = t.path }
@@ -774,6 +790,187 @@ function M.open_detail(item)
 	end, "Jump to code")
 end
 
+-- ---------------------------------------------------------------------------
+-- In-file marks and inline popup
+--
+-- While :PRComments is active, lines a thread is about are highlighted in their
+-- buffers. K on such a line pops the thread up inline (elsewhere K is untouched);
+-- <cr> in the popup opens the full thread buffer.
+-- ---------------------------------------------------------------------------
+
+local marks_ns = vim.api.nvim_create_namespace("pr_comment_marks")
+local marks_group = "pr_comments_marks"
+local K_DESC = "PR comment (falls back to default K)"
+
+local marks_by_file = {} ---@type table<string, PRThread[]>  normalized abs path -> threads
+local mark_threads = {} ---@type table<integer, PRThread>    extmark id -> thread
+local saved_k = {} ---@type table<integer, table?>            buf -> original K mapping
+
+vim.api.nvim_set_hl(0, "PRCommentLine", { default = true, link = "DiffChange" })
+vim.api.nvim_set_hl(0, "PRCommentResolved", { default = true, link = "CursorLine" })
+vim.api.nvim_set_hl(0, "PRCommentSign", { default = true, link = "DiagnosticWarn" })
+vim.api.nvim_set_hl(0, "PRCommentSignResolved", { default = true, link = "DiagnosticOk" })
+
+---Threads (in extmark order) whose range covers `lnum` (1-indexed) in `buf`.
+local function threads_at(buf, lnum)
+	local found = {}
+	local row = lnum - 1
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, marks_ns, { row, 0 }, { row, -1 }, { overlap = true, details = true })) do
+		local t = mark_threads[m[1]]
+		if t then
+			table.insert(found, t)
+		end
+	end
+	return found
+end
+
+---Open the full-thread markdown buffer for a thread.
+local function open_thread_detail(t)
+	M.open_detail({ thread = t, comment = t.comments[1] })
+end
+
+---Pop the thread(s) on the cursor line up inline. Calling again focuses the popup.
+---@return boolean shown  false if the cursor line has no thread
+function M.show_inline()
+	local threads = threads_at(0, vim.api.nvim_win_get_cursor(0)[1])
+	if #threads == 0 then
+		return false
+	end
+	local lines = {}
+	for i, t in ipairs(threads) do
+		if i > 1 then
+			vim.list_extend(lines, { "", "---", "" })
+		end
+		vim.list_extend(lines, (M.render_thread_lines(t, { hunk = false })))
+	end
+	local fbuf, fwin = vim.lsp.util.open_floating_preview(lines, "markdown", {
+		border = "rounded",
+		focus_id = "pr_comment",
+		max_width = 90,
+		max_height = 25,
+		wrap = true,
+		wrap_at = 88,
+	})
+	vim.keymap.set("n", "<cr>", function()
+		if vim.api.nvim_win_is_valid(fwin) then
+			vim.api.nvim_win_close(fwin, true)
+		end
+		open_thread_detail(threads[1])
+	end, { buffer = fbuf, nowait = true, desc = "Open full thread" })
+	vim.keymap.set("n", "q", function()
+		if vim.api.nvim_win_is_valid(fwin) then
+			vim.api.nvim_win_close(fwin, true)
+		end
+	end, { buffer = fbuf, nowait = true, desc = "Close" })
+	return true
+end
+
+---Run whatever K did before we mapped it.
+local function fallback_k(buf)
+	local orig = saved_k[buf]
+	if orig and orig.callback then
+		return orig.callback()
+	elseif orig and orig.rhs and orig.rhs ~= "" then
+		local keys = vim.api.nvim_replace_termcodes(orig.rhs, true, false, true)
+		return vim.api.nvim_feedkeys(keys, orig.noremap == 1 and "n" or "m", false)
+	end
+	if #vim.lsp.get_clients({ bufnr = buf }) > 0 then
+		return vim.lsp.buf.hover()
+	end
+	vim.api.nvim_feedkeys("K", "n", false) -- builtin keywordprg
+end
+
+local function map_k(buf)
+	local existing = vim.fn.maparg("K", "n", false, true)
+	if existing.desc == K_DESC then
+		return
+	end
+	saved_k[buf] = (existing.buffer == 1) and existing or nil
+	vim.keymap.set("n", "K", function()
+		if not M.show_inline() then
+			fallback_k(buf)
+		end
+	end, { buffer = buf, desc = K_DESC })
+end
+
+local function unmap_k(buf)
+	local cur = vim.fn.maparg("K", "n", false, true)
+	if cur.buffer == 1 and cur.desc == K_DESC then
+		pcall(vim.keymap.del, "n", "K", { buffer = buf })
+		if saved_k[buf] then
+			pcall(vim.fn.mapset, "n", false, saved_k[buf])
+		end
+	end
+	saved_k[buf] = nil
+end
+
+---Highlight the commented lines of `buf` if any thread belongs to its file.
+local function apply_marks(buf)
+	if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "" then
+		return
+	end
+	vim.api.nvim_buf_clear_namespace(buf, marks_ns, 0, -1)
+	local threads = marks_by_file[vim.fs.normalize(vim.api.nvim_buf_get_name(buf))]
+	if not threads then
+		return
+	end
+	local last = vim.api.nvim_buf_line_count(buf)
+	for _, t in ipairs(threads) do
+		-- outdated threads keep their original line numbers, which may be past the end now
+		local first = math.min(math.max(t.start_line or t.line or 1, 1), last)
+		local final = math.min(math.max(t.line or first, first), last)
+		local ok, id = pcall(vim.api.nvim_buf_set_extmark, buf, marks_ns, first - 1, 0, {
+			end_row = final - 1,
+			end_col = #(vim.api.nvim_buf_get_lines(buf, final - 1, final, false)[1] or ""),
+			line_hl_group = t.resolved and "PRCommentResolved" or "PRCommentLine",
+			sign_text = t.resolved and "✓" or "●",
+			sign_hl_group = t.resolved and "PRCommentSignResolved" or "PRCommentSign",
+			invalidate = true,
+			undo_restore = false,
+			priority = 50,
+		})
+		if ok then
+			mark_threads[id] = t
+		end
+	end
+	map_k(buf)
+end
+
+---Remove every mark, the K mapping and the autocmds.
+function M.clear_marks()
+	pcall(vim.api.nvim_del_augroup_by_name, marks_group)
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_valid(buf) then
+			vim.api.nvim_buf_clear_namespace(buf, marks_ns, 0, -1)
+			unmap_k(buf)
+		end
+	end
+	marks_by_file, mark_threads = {}, {}
+end
+
+---Mark the commented lines in all current and future buffers.
+---@param pr PRData
+function M.set_marks(pr)
+	M.clear_marks()
+	local root = git_root()
+	for _, t in ipairs(pr.threads) do
+		local path = vim.fs.normalize(root .. "/" .. t.path)
+		marks_by_file[path] = marks_by_file[path] or {}
+		table.insert(marks_by_file[path], t)
+	end
+	local group = vim.api.nvim_create_augroup(marks_group, { clear = true })
+	-- LspAttach: the LSP keymaps replace our buffer-local K, so map it again afterwards
+	vim.api.nvim_create_autocmd({ "BufReadPost", "BufWinEnter", "LspAttach" }, {
+		group = group,
+		callback = function(ev)
+			apply_marks(ev.buf)
+		end,
+	})
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		apply_marks(buf)
+	end
+end
+
 ---Drop resolved review threads. Top-level PR/review comments can't be resolved, so they stay.
 ---@param pr PRData
 ---@return PRData
@@ -802,6 +999,7 @@ function M.show(opts)
 		end
 		ensure_source()
 		current = M.build_items(pr)
+		M.set_marks(pr)
 		local view = require("trouble").open({ mode = SOURCE, new = false, refresh = true })
 		if view then
 			-- Top level visible (depth 1); file nodes folded so their threads are hidden. Level 0 would hide every row.

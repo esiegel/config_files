@@ -48,6 +48,11 @@ end, {
 	desc = "Show PR comments and threads in Trouble: [number] [unresolved] (defaults to current branch's PR)",
 })
 
+-- :PRCommentsClear: remove the in-file comment highlights and the K popup mapping
+vim.api.nvim_create_user_command("PRCommentsClear", function()
+	require("util.pr").clear_marks()
+end, { desc = "Remove PR comment highlights from buffers" })
+
 -- :SyncBuffers
 -- Make the buffer list match the output of the `recent_changes` zsh function (files changed on
 -- this branch) and the `modified_files` alias (uncommitted and untracked files): delete listed file buffers that aren't in it and add the
