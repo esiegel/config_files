@@ -22,6 +22,8 @@ local M = {}
 ---@field kind "issue"|"review"|"thread"  where the comment lives
 ---@field state? string                   review state (APPROVED, ...) for kind="review"
 ---@field diff_hunk? string               diff context, for kind="thread"
+---@field can_update boolean             the viewer may edit it
+---@field can_delete boolean             the viewer may delete it
 
 ---@class PRThread
 ---@field id string
@@ -32,7 +34,13 @@ local M = {}
 ---@field outdated boolean
 ---@field comments PRComment[]  root comment first, then replies in order
 
+---@class PRRange
+---@field first integer  1-indexed first row of the comment in the rendered buffer
+---@field comment PRComment
+---@field thread? PRThread  nil for PR-level comments
+
 ---@class PRData
+---@field id? string  GraphQL node id of the PR (needed to add conversation comments)
 ---@field number integer
 ---@field title string
 ---@field url string
@@ -44,9 +52,9 @@ local PAGE_SIZE = 100
 local MAX_PAGES = 10 -- per list; PAGE_SIZE * MAX_PAGES items at most
 
 local PAGE_INFO = "pageInfo { hasNextPage endCursor }"
-local COMMENT_NODES = "nodes { id author { login } body createdAt url }"
+local COMMENT_NODES = "nodes { id author { login } body createdAt url viewerCanUpdate viewerCanDelete }"
 -- Review-thread comments also carry the diff they were left on (IssueComment has no such field)
-local THREAD_COMMENT_NODES = "nodes { id author { login } body createdAt url diffHunk }"
+local THREAD_COMMENT_NODES = "nodes { id author { login } body createdAt url diffHunk viewerCanUpdate viewerCanDelete }"
 
 -- The three PR-level lists, each paginated independently. `%s` in PR_QUERY is
 -- replaced with one of these.
@@ -77,6 +85,7 @@ local PR_QUERY = [[
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      id
       number
       title
       url
@@ -135,11 +144,13 @@ local function to_comment(node, kind)
 		kind = kind,
 		state = node.state,
 		diff_hunk = node.diffHunk,
+		can_update = node.viewerCanUpdate == true,
+		can_delete = node.viewerCanDelete == true,
 	}
 end
 
 ---Normalize raw GraphQL nodes into PRData.
----@param raw {number: integer, title: string, url: string, comments: table[], reviews: table[], threads: table[], truncated?: boolean}
+---@param raw {id?: string, number: integer, title: string, url: string, comments: table[], reviews: table[], threads: table[], truncated?: boolean}
 ---  threads[i].comments is a plain array of comment nodes
 ---@return PRData
 function M.parse(raw)
@@ -178,6 +189,7 @@ function M.parse(raw)
 	end
 
 	return {
+		id = raw.id,
 		number = raw.number,
 		title = raw.title,
 		url = raw.url,
@@ -279,7 +291,7 @@ local function fetch_pr(owner, name, number, cb)
 		paginate(PR_QUERY:format(CONNECTIONS[field]), vim.deepcopy(base), function(data)
 			local pr = data.repository and data.repository.pullRequest
 			if pr then
-				raw.number, raw.title, raw.url = pr.number, pr.title, pr.url
+				raw.id, raw.number, raw.title, raw.url = pr.id, pr.number, pr.title, pr.url
 			end
 			return pr and pr[field]
 		end, function(nodes, err, capped)
@@ -522,6 +534,22 @@ local source = {
 						end,
 						desc = "Show full thread (markdown)",
 					},
+					R = {
+						action = function(_, ctx)
+							if ctx.item and ctx.item.thread then
+								M.toggle_resolved(ctx.item.thread)
+							end
+						end,
+						desc = "Toggle thread resolved",
+					},
+					r = {
+						action = function(_, ctx)
+							if ctx.item and ctx.item.comment then
+								M.reply(ctx.item.thread, ctx.item.comment)
+							end
+						end,
+						desc = "Reply to thread / comment on PR",
+					},
 				},
 			},
 		},
@@ -585,8 +613,9 @@ end
 
 ---@param c PRComment
 ---@param reply? boolean  prefix with a reply arrow
+---@param diff_lang? string  fence language for GitHub suggestions (nil = plain fence)
 ---@return string[]
-function M.render_comment_lines(c, reply)
+function M.render_comment_lines(c, reply, diff_lang)
 	local head = string.format("%s**%s** · %s", reply and "↳ " or "", c.author, fmt_time(c.created_at))
 	if c.state then
 		head = head .. "  `" .. c.state .. "`"
@@ -597,7 +626,7 @@ function M.render_comment_lines(c, reply)
 		if not in_suggestion and l:match("^%s*```+%s*suggestion") then
 			-- show GitHub suggestions as an added-lines diff
 			in_suggestion = true
-			table.insert(lines, "```diff")
+			table.insert(lines, "```" .. (diff_lang or ""))
 		elseif in_suggestion and l:match("^%s*```+%s*$") then
 			in_suggestion = false
 			table.insert(lines, "```")
@@ -610,9 +639,11 @@ end
 
 ---Render an inline review thread: location, diff context, then root + replies.
 ---@param t PRThread
----@param opts? {hunk?: boolean}  hunk=false omits the diff context (default true)
+---@param opts? {hunk?: boolean, diff_lang?: string}  hunk=false omits the diff context (default true).
+---  diff_lang is the fence language for suggestions; leave nil in treesitter-markdown buffers (see below)
 ---@return string[] lines
 ---@return {row: integer, count: integer, path: string}? hunk  0-indexed first row and line count of the hunk body
+---@return PRRange[] ranges  where each comment starts, for mapping a cursor row to a comment
 function M.render_thread_lines(t, opts)
 	opts = opts or {}
 	local head = string.format("# %s:%s", t.path, t.line or "?")
@@ -627,29 +658,36 @@ function M.render_thread_lines(t, opts)
 	local hunk = t.comments[1] and t.comments[1].diff_hunk
 	local hunk_pos
 	if opts.hunk ~= false and hunk and hunk ~= "" then
-		vim.list_extend(lines, { "````diff" })
+		-- Plain fence on purpose: a `diff` fence makes treesitter-markdown inject the diff parser, and if its
+		-- highlights query is out of sync with the parser the resulting error disables treesitter
+		-- highlighting in every buffer. highlight_hunk colors these rows itself.
+		vim.list_extend(lines, { "````" })
 		local hunk_lines = body_lines(hunk)
 		hunk_pos = { row = #lines, count = #hunk_lines, path = t.path }
 		vim.list_extend(lines, hunk_lines)
 		vim.list_extend(lines, { "````", "" })
 	end
 
+	local ranges = {}
 	for i, c in ipairs(t.comments) do
 		if i > 1 then
 			vim.list_extend(lines, { "", "---", "" })
 		end
-		vim.list_extend(lines, M.render_comment_lines(c, i > 1))
+		table.insert(ranges, { first = #lines + 1, comment = c, thread = t })
+		vim.list_extend(lines, M.render_comment_lines(c, i > 1, opts.diff_lang))
 	end
-	return lines, hunk_pos
+	return lines, hunk_pos, ranges
 end
 
 ---Render a top-level (PR conversation / review) comment.
 ---@param c PRComment
 ---@return string[]
+---@return PRRange[]
 function M.render_top_level_lines(c)
 	local lines = { c.kind == "review" and "# Review" or "# PR conversation", "" }
+	local ranges = { { first = #lines + 1, comment = c } }
 	vim.list_extend(lines, M.render_comment_lines(c))
-	return lines
+	return lines, ranges
 end
 
 -- ---------------------------------------------------------------------------
@@ -714,10 +752,269 @@ function M.highlight_hunk(buf, hunk)
 end
 
 -- ---------------------------------------------------------------------------
+-- Reply / edit / delete
+-- ---------------------------------------------------------------------------
+
+-- Set by M.show so a change can refetch the same PR
+local state = {} ---@type {number?: integer, pr_id?: string, unresolved_only?: boolean}
+
+local MUTATIONS = {
+	reply_thread = [[mutation($id: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } }
+}]],
+	reply_issue = [[mutation($id: ID!, $body: String!) {
+  addComment(input: {subjectId: $id, body: $body}) { commentEdge { node { id } } }
+}]],
+	edit_thread = [[mutation($id: ID!, $body: String!) {
+  updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) { pullRequestReviewComment { id } }
+}]],
+	edit_issue = [[mutation($id: ID!, $body: String!) {
+  updateIssueComment(input: {id: $id, body: $body}) { issueComment { id } }
+}]],
+	delete_thread = [[mutation($id: ID!) {
+  deletePullRequestReviewComment(input: {id: $id}) { clientMutationId }
+}]],
+	resolve = [[mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) { thread { id } }
+}]],
+	unresolve = [[mutation($id: ID!) {
+  unresolveReviewThread(input: {threadId: $id}) { thread { id } }
+}]],
+	delete_issue = [[mutation($id: ID!) {
+  deleteIssueComment(input: {id: $id}) { clientMutationId }
+}]],
+}
+
+---Refetch the PR we're showing, rebuild the Trouble list and in-file marks, then hand the fresh data on.
+---@param cb? fun(pr: PRData)
+function M.refresh(cb)
+	if not state.number then
+		return
+	end
+	M.fetch({ number = state.number }, function(pr, err)
+		if not pr then
+			return vim.notify("PRComments: refresh failed: " .. (err or "unknown error"), vim.log.levels.ERROR)
+		end
+		state.pr_id = pr.id
+		if state.unresolved_only then
+			pr = M.only_unresolved(pr)
+		end
+		current = M.build_items(pr)
+		M.set_marks(pr)
+		pcall(function()
+			require("trouble").refresh({ mode = SOURCE })
+		end)
+		if cb then
+			cb(pr)
+		end
+	end)
+end
+
+---Run a mutation, then refresh. `finish(ok)` lets a compose buffer know whether to close.
+local function mutate(name, vars, msg, reopen, finish)
+	gql(MUTATIONS[name], vars, function(data, err)
+		if not data then
+			vim.notify("PRComments: " .. (err or "request failed"), vim.log.levels.ERROR)
+			return finish and finish(false)
+		end
+		vim.notify("PRComments: " .. msg)
+		if finish then
+			finish(true)
+		end
+		M.refresh(reopen)
+	end)
+end
+
+local compose_count = 0
+
+---Open a scratch markdown buffer to write in. :w or <C-s> submits, q cancels.
+---@param opts {title: string, body?: string, on_submit: fun(body: string, finish: fun(ok: boolean))}
+local function compose(opts)
+	local from_win = vim.api.nvim_get_current_win()
+	compose_count = compose_count + 1
+	vim.cmd("belowright 10new")
+	local win = vim.api.nvim_get_current_win()
+	local buf = vim.api.nvim_get_current_buf()
+	vim.bo[buf].buftype = "acwrite"
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].swapfile = false
+	vim.bo[buf].filetype = "markdown"
+	vim.api.nvim_buf_set_name(buf, ("pr-comment://%d"):format(compose_count))
+	if opts.body and opts.body ~= "" then
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, body_lines(opts.body))
+	end
+	vim.bo[buf].modified = false
+	vim.wo[win].winbar = opts.title:gsub("%%", "%%%%") .. "   <C-s> submit · q cancel"
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+
+	local function close()
+		vim.cmd("stopinsert") -- submitted from insert mode with <C-s>: don't carry it into the next window
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_win_close(win, true)
+		end
+		if vim.api.nvim_win_is_valid(from_win) then
+			vim.api.nvim_set_current_win(from_win)
+		end
+	end
+	local submitting = false
+	vim.api.nvim_create_autocmd("BufWriteCmd", {
+		buffer = buf,
+		callback = function()
+			local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+			if text == "" then
+				return vim.notify("PRComments: comment is empty", vim.log.levels.WARN)
+			end
+			if submitting then
+				return
+			end
+			submitting = true
+			opts.on_submit(text, function(ok)
+				submitting = false
+				if ok then
+					vim.bo[buf].modified = false
+					close()
+				end
+			end)
+		end,
+	})
+	local function map(modes, lhs, fn, desc)
+		vim.keymap.set(modes, lhs, fn, { buffer = buf, nowait = true, desc = desc })
+	end
+	map({ "n", "i" }, "<C-s>", "<cmd>write<cr>", "Submit")
+	map("n", "q", function()
+		if vim.bo[buf].modified and vim.fn.confirm("Discard this comment?", "&Discard\n&Keep editing", 2) ~= 1 then
+			return
+		end
+		vim.bo[buf].modified = false
+		close()
+	end, "Cancel")
+	vim.cmd("startinsert")
+end
+
+---Reply to a thread, or add a PR conversation comment when `thread` is nil.
+---@param thread? PRThread
+---@param comment PRComment
+---@param reopen? fun(pr: PRData)
+function M.reply(thread, comment, reopen)
+	if not thread and comment.kind ~= "issue" then
+		return vim.notify("PRComments: can't reply to a review summary here", vim.log.levels.WARN)
+	end
+	compose({
+		title = thread and ("Reply to " .. comment.author) or "Comment on PR",
+		on_submit = function(body, finish)
+			if thread then
+				mutate("reply_thread", { id = thread.id, body = body }, "reply posted", reopen, finish)
+			elseif state.pr_id then
+				mutate("reply_issue", { id = state.pr_id, body = body }, "comment posted", reopen, finish)
+			else
+				vim.notify("PRComments: PR id unknown, run :PRComments again", vim.log.levels.ERROR)
+				finish(false)
+			end
+		end,
+	})
+end
+
+---@param comment PRComment
+---@param reopen? fun(pr: PRData)
+function M.edit(comment, reopen)
+	if comment.kind == "review" or not comment.can_update then
+		return vim.notify("PRComments: you can't edit this comment", vim.log.levels.WARN)
+	end
+	local kind = comment.kind == "thread" and "edit_thread" or "edit_issue"
+	compose({
+		title = "Edit comment",
+		body = comment.body,
+		on_submit = function(body, finish)
+			mutate(kind, { id = comment.id, body = body }, "comment updated", reopen, finish)
+		end,
+	})
+end
+
+---@param comment PRComment
+---@param reopen? fun(pr: PRData)
+function M.delete(comment, reopen)
+	if comment.kind == "review" or not comment.can_delete then
+		return vim.notify("PRComments: you can't delete this comment", vim.log.levels.WARN)
+	end
+	if vim.fn.confirm("Delete this comment by " .. comment.author .. "?", "&Delete\n&Cancel", 2) ~= 1 then
+		return
+	end
+	local kind = comment.kind == "thread" and "delete_thread" or "delete_issue"
+	mutate(kind, { id = comment.id }, "comment deleted", reopen)
+end
+
+---Toggle a review thread between resolved and unresolved.
+---@param thread PRThread
+---@param reopen? fun(pr: PRData)
+function M.toggle_resolved(thread, reopen)
+	if thread.resolved then
+		mutate("unresolve", { id = thread.id }, "thread reopened", reopen)
+	else
+		mutate("resolve", { id = thread.id }, "thread resolved", reopen)
+	end
+end
+
+---Install r/e/d/R on a rendered comment buffer; they act on the comment under the cursor.
+---@param buf integer
+---@param ranges PRRange[]
+---@param opts {before?: fun(), reopen?: fun(pr: PRData)}
+local function attach_actions(buf, ranges, opts)
+	local function at_cursor()
+		local row = vim.api.nvim_win_get_cursor(0)[1]
+		local hit = ranges[1]
+		for _, r in ipairs(ranges) do
+			if r.first <= row then
+				hit = r
+			end
+		end
+		return hit
+	end
+	-- `allowed` is checked first so a refused action (someone else's comment) leaves the popup open
+	local function map(lhs, fn, desc, allowed)
+		vim.keymap.set("n", lhs, function()
+			local r = at_cursor()
+			if not r then
+				return
+			end
+			if opts.before and allowed(r) then
+				opts.before()
+			end
+			fn(r)
+		end, { buffer = buf, nowait = true, desc = desc })
+	end
+	map("r", function(r)
+		M.reply(r.thread, r.comment, opts.reopen)
+	end, "Reply", function(r)
+		return r.thread ~= nil or r.comment.kind == "issue"
+	end)
+	map("R", function(r)
+		if not r.thread then
+			return vim.notify("PRComments: only review threads can be resolved", vim.log.levels.WARN)
+		end
+		M.toggle_resolved(r.thread, opts.reopen)
+	end, "Toggle resolved", function(r)
+		-- close the popup so the reopened one shows the new status instead of the stale text
+		return r.thread ~= nil
+	end)
+	map("e", function(r)
+		M.edit(r.comment, opts.reopen)
+	end, "Edit comment", function(r)
+		return r.comment.kind ~= "review" and r.comment.can_update
+	end)
+	map("d", function(r)
+		M.delete(r.comment, opts.reopen)
+	end, "Delete comment", function(r)
+		return r.comment.kind ~= "review" and r.comment.can_delete
+	end)
+end
+
+-- ---------------------------------------------------------------------------
 -- Detail buffer
 -- ---------------------------------------------------------------------------
 
 local detail_win ---@type integer?
+local detail_origin ---@type integer?  window to return to when the detail closes
 
 -- Parsed as markdown; also the only filetype render-markdown.nvim is enabled for (see plugins/markdown.lua)
 local DETAIL_FT = "pr_comment"
@@ -730,15 +1027,20 @@ function M.open_detail(item)
 	if not item or not item.comment then
 		return
 	end
-	local lines, hunk
+	local lines, hunk, ranges
 	if item.thread then
-		lines, hunk = M.render_thread_lines(item.thread)
+		lines, hunk, ranges = M.render_thread_lines(item.thread)
 	else
-		lines = M.render_top_level_lines(item.comment)
+		lines, ranges = M.render_top_level_lines(item.comment)
 	end
 	local url = (item.thread and item.thread.comments[1] or item.comment).url
 
-	local trouble_win = vim.api.nvim_get_current_win()
+	-- Reopening after a change runs from the detail window itself, so keep the original Trouble window
+	local cur_win = vim.api.nvim_get_current_win()
+	if cur_win ~= detail_win then
+		detail_origin = cur_win
+	end
+	local trouble_win = detail_origin
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 	-- Own filetype so render-markdown only styles these (immutable) buffers, not real .md files
@@ -788,6 +1090,29 @@ function M.open_detail(item)
 	map("<cr>", function()
 		M.open_item(item)
 	end, "Jump to code")
+
+	-- r/e/d: after a change, show the refreshed thread (or close if it is gone)
+	attach_actions(buf, ranges, {
+		reopen = function(pr)
+			if item.thread then
+				for _, t in ipairs(pr.threads) do
+					if t.id == item.thread.id then
+						return M.open_detail({ thread = t, comment = t.comments[1] })
+					end
+				end
+			else
+				for _, c in ipairs(pr.comments) do
+					if c.id == item.comment.id then
+						return M.open_detail({ comment = c })
+					end
+				end
+			end
+			if detail_win and vim.api.nvim_win_is_valid(detail_win) then
+				vim.api.nvim_win_close(detail_win, true)
+			end
+			detail_win = nil
+		end,
+	})
 end
 
 -- ---------------------------------------------------------------------------
@@ -836,12 +1161,18 @@ function M.show_inline()
 	if #threads == 0 then
 		return false
 	end
-	local lines = {}
+	local origin = vim.api.nvim_get_current_win()
+	local lines, ranges = {}, {}
 	for i, t in ipairs(threads) do
 		if i > 1 then
 			vim.list_extend(lines, { "", "---", "" })
 		end
-		vim.list_extend(lines, (M.render_thread_lines(t, { hunk = false })))
+		local tl, _, tr = M.render_thread_lines(t, { hunk = false, diff_lang = "diff" })
+		for _, r in ipairs(tr) do
+			r.first = r.first + #lines
+			table.insert(ranges, r)
+		end
+		vim.list_extend(lines, tl)
 	end
 	local fbuf, fwin = vim.lsp.util.open_floating_preview(lines, "markdown", {
 		border = "rounded",
@@ -862,6 +1193,24 @@ function M.show_inline()
 			vim.api.nvim_win_close(fwin, true)
 		end
 	end, { buffer = fbuf, nowait = true, desc = "Close" })
+	attach_actions(fbuf, ranges, {
+		before = function()
+			if vim.api.nvim_win_is_valid(fwin) then
+				vim.api.nvim_win_close(fwin, true)
+			end
+		end,
+		reopen = function()
+			if vim.api.nvim_win_is_valid(origin) then
+				vim.api.nvim_set_current_win(origin)
+				-- the window switch queues a CursorMoved, which would close a popup opened right now
+				vim.defer_fn(function()
+					if vim.api.nvim_get_current_win() == origin then
+						M.show_inline()
+					end
+				end, 50)
+			end
+		end,
+	})
 	return true
 end
 
@@ -997,6 +1346,7 @@ function M.show(opts)
 		if opts.unresolved_only then
 			pr = M.only_unresolved(pr)
 		end
+		state = { number = pr.number, pr_id = pr.id, unresolved_only = opts.unresolved_only }
 		ensure_source()
 		current = M.build_items(pr)
 		M.set_marks(pr)
